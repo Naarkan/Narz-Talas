@@ -1,0 +1,6 @@
+{
+  "name": "Narz — Минималистичная одежда · Токио",
+  "description": "Элегантная минималистичная одежда Narz в светлых тонах. Флагманский бутик в самом центре Токио (Гинза), история бренда и удобный онлайн-заказ.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
