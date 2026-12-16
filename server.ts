@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import {fileURLToPath} from 'url';
 import chatHandler from './api/chat.ts';
+import checkoutHandler from './api/checkout.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,6 +16,7 @@ async function startServer() {
   app.use(express.json({limit: '1mb'}));
 
   app.all('/api/chat', chatHandler);
+  app.all('/api/checkout', checkoutHandler);
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {

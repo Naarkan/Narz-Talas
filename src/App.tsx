@@ -22,7 +22,10 @@ const CART_STORAGE_KEY = 'narz-tokyo-cart-v1';
 export default function App() {
   const [activePage, setActivePage] = useState<PageView>('home');
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
-  const [isCartOpen, setIsCartOpen] = useState(false);
+  // Open the cart right away when the customer returns from Stripe Checkout.
+  const [isCartOpen, setIsCartOpen] = useState(() =>
+    new URLSearchParams(window.location.search).has('checkout')
+  );
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [cartItems, setCartItems] = useState<CartItem[]>(() => {
     try {

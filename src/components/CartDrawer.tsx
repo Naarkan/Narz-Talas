@@ -1,6 +1,7 @@
 import {CheckCircle2, Minus, Plus, ShoppingBag, Trash2, X} from 'lucide-react';
 import {useEffect, useState, type FormEvent} from 'react';
 import {formatPrice, type GarmentSize, type Product} from '../data/catalog';
+import {FREE_SHIPPING_THRESHOLD, getShippingCost} from '../data/shipping';
 import {ResilientImage} from './ResilientImage';
 
 export interface CartItem {
@@ -19,7 +20,28 @@ interface CartDrawerProps {
   onBrowseCollection: () => void;
 }
 
-const FREE_SHIPPING_THRESHOLD = 30000;
+const CUSTOMER_STORAGE_KEY = 'narz-checkout-customer';
+
+// Contact details are kept for this browser tab so that they survive the trip to Stripe.
+function loadCustomer(): {name: string; contact: string; address: string} {
+  try {
+    const saved = JSON.parse(window.sessionStorage.getItem(CUSTOMER_STORAGE_KEY) ?? '{}');
+    return {
+      name: String(saved?.name ?? ''),
+      contact: String(saved?.contact ?? ''),
+      address: String(saved?.address ?? ''),
+    };
+  } catch {
+    return {name: '', contact: '', address: ''};
+  }
+}
+
+function clearCheckoutParams() {
+  const url = new URL(window.location.href);
+  url.searchParams.delete('checkout');
+  url.searchParams.delete('session_id');
+  window.history.replaceState(null, '', url);
+}
 
 export function CartDrawer({
   isOpen,
@@ -30,14 +52,15 @@ export function CartDrawer({
   onClearCart,
   onBrowseCollection,
 }: CartDrawerProps) {
-  const [step, setStep] = useState<'bag' | 'checkout' | 'confirmed'>('bag');
-  const [customerName, setCustomerName] = useState('');
-  const [customerContact, setCustomerContact] = useState('');
-  const [shippingAddress, setShippingAddress] = useState('');
+  const [step, setStep] = useState<'bag' | 'checkout' | 'verifying' | 'confirmed'>('bag');
+  const [customerName, setCustomerName] = useState(() => loadCustomer().name);
+  const [customerContact, setCustomerContact] = useState(() => loadCustomer().contact);
+  const [shippingAddress, setShippingAddress] = useState(() => loadCustomer().address);
   const [paymentMethod, setPaymentMethod] = useState<'card' | 'cod'>('card');
   const [orderNumber, setOrderNumber] = useState('');
   const [confirmedTotal, setConfirmedTotal] = useState(0);
   const [formError, setFormError] = useState('');
+  const [isRedirecting, setIsRedirecting] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -54,24 +77,119 @@ export function CartDrawer({
     }
   }, [items.length, step]);
 
+  // Handle the return from Stripe Checkout.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const result = params.get('checkout');
+    if (result === 'cancelled') {
+      clearCheckoutParams();
+      setStep('checkout');
+      setFormError('Оплата отменена. Товары остались в корзине.');
+      return;
+    }
+    if (result !== 'success') return;
+
+    const verify = async () => {
+      setStep('verifying');
+      try {
+        const sessionId = encodeURIComponent(params.get('session_id') ?? '');
+        const response = await fetch(`/api/checkout?session_id=${sessionId}`);
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error);
+        clearCheckoutParams();
+        if (!data.paid) {
+          setStep('checkout');
+          setFormError('Платёж не завершён. Попробуйте ещё раз.');
+          return;
+        }
+        setOrderNumber(data.orderNumber ?? '');
+        setConfirmedTotal(data.total);
+        onClearCart();
+        setStep('confirmed');
+      } catch {
+        // The address is kept, so reloading the page checks the payment again.
+        setStep('checkout');
+        setFormError(
+          'Не удалось проверить платёж. Не оплачивайте повторно, сначала обновите страницу.'
+        );
+      }
+    };
+    void verify();
+    // Runs once: the result is only in the address when the page loads.
+  }, []);
+
+  // The browser may restore this page from memory when the customer presses Back on Stripe.
+  useEffect(() => {
+    const handlePageShow = () => setIsRedirecting(false);
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
+
   if (!isOpen) return null;
 
   const subtotal = items.reduce(
     (sum, item) => sum + item.product.price * item.quantity,
     0
   );
-  const shippingCost = subtotal >= FREE_SHIPPING_THRESHOLD || subtotal === 0 ? 0 : 1200;
+  const shippingCost = getShippingCost(subtotal);
   const total = subtotal + shippingCost;
   const remainingForFreeShipping = Math.max(0, FREE_SHIPPING_THRESHOLD - subtotal);
   const freeShippingProgress = Math.min(100, (subtotal / FREE_SHIPPING_THRESHOLD) * 100);
 
+  const startCardPayment = async () => {
+    setIsRedirecting(true);
+    try {
+      window.sessionStorage.setItem(
+        CUSTOMER_STORAGE_KEY,
+        JSON.stringify({
+          name: customerName,
+          contact: customerContact,
+          address: shippingAddress,
+        })
+      );
+    } catch {
+      // Ignore storage errors
+    }
+    try {
+      const response = await fetch('/api/checkout', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          name: customerName,
+          contact: customerContact,
+          address: shippingAddress,
+          items: items.map((item) => ({
+            productId: item.product.id,
+            size: item.size,
+            quantity: item.quantity,
+          })),
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.url) {
+        setFormError(data.error ?? 'Оплата картой сейчас недоступна. Попробуйте позже.');
+        setIsRedirecting(false);
+        return;
+      }
+      window.location.assign(data.url);
+    } catch {
+      setFormError('Не удалось перейти к оплате. Проверьте подключение к интернету.');
+      setIsRedirecting(false);
+    }
+  };
+
   const handlePlaceOrder = (e: FormEvent) => {
     e.preventDefault();
+    if (isRedirecting) return;
     if (!customerName.trim() || !customerContact.trim() || !shippingAddress.trim()) {
       setFormError('Пожалуйста, заполните имя, контактные данные и адрес доставки.');
       return;
     }
     setFormError('');
+    if (paymentMethod === 'card') {
+      void startCardPayment();
+      return;
+    }
     const generatedNumber = `NRZ-${Math.floor(1040 + Math.random() * 8900)}`;
     setOrderNumber(generatedNumber);
     setConfirmedTotal(total);
@@ -103,7 +221,7 @@ export function CartDrawer({
           <div className="flex items-center gap-2.5">
             <ShoppingBag className="w-4 h-4 text-[#1A1918]" strokeWidth={1.6} />
             <h2 className="text-[16px] font-medium text-[#1A1918]">
-              {step === 'checkout'
+              {step === 'checkout' || step === 'verifying'
                 ? 'Оформление заказа'
                 : step === 'confirmed'
                   ? 'Заказ подтверждён'
@@ -123,7 +241,11 @@ export function CartDrawer({
 
         {/* Drawer Body */}
         <div className="flex-1 overflow-y-auto px-6 py-6">
-          {step === 'confirmed' ? (
+          {step === 'verifying' ? (
+            <p className="py-12 text-center text-[14px] text-[#6B6661]" role="status">
+              Проверяем оплату…
+            </p>
+          ) : step === 'confirmed' ? (
             <div className="py-8 flex flex-col items-start">
               <CheckCircle2
                 className="w-10 h-10 text-[#1A1918] mb-5"
@@ -280,13 +402,13 @@ export function CartDrawer({
                     При получении
                   </button>
                 </div>
+                {paymentMethod === 'card' && (
+                  <p className="mt-2 text-[12px] leading-[1.6] text-[#6B6661]">
+                    Тестовый режим Stripe: деньги не списываются. Карта для проверки —
+                    4242 4242 4242 4242, любой будущий срок и любой CVC.
+                  </p>
+                )}
               </div>
-
-              {formError && (
-                <p className="text-[13px] text-[#8A3B2E]" role="alert">
-                  {formError}
-                </p>
-              )}
             </form>
           ) : (
             <div className="space-y-6">
@@ -389,7 +511,7 @@ export function CartDrawer({
         </div>
 
         {/* Drawer Footer */}
-        {items.length > 0 && step !== 'confirmed' && (
+        {items.length > 0 && step !== 'confirmed' && step !== 'verifying' && (
           <div className="p-6 border-t border-[#E6E2DC] bg-[#FFFFFF] space-y-4">
             <div className="space-y-1.5 text-[13px]">
               <div className="flex justify-between text-[#6B6661]">
@@ -407,6 +529,12 @@ export function CartDrawer({
                 <span className="tabular-nums">{formatPrice(total)}</span>
               </div>
             </div>
+
+            {step === 'checkout' && formError && (
+              <p className="text-[13px] text-[#8A3B2E]" role="alert">
+                {formError}
+              </p>
+            )}
 
             {step === 'bag' ? (
               <button
@@ -428,9 +556,14 @@ export function CartDrawer({
                 <button
                   type="submit"
                   form="checkout-form"
-                  className="flex-1 py-3.5 px-6 min-h-[46px] bg-[#1A1918] text-[#FAF9F7] text-[14px] font-medium rounded-sm hover:bg-[#33302E] transition-colors cursor-pointer"
+                  disabled={isRedirecting}
+                  className="disabled:opacity-60 disabled:cursor-wait flex-1 py-3.5 px-6 min-h-[46px] bg-[#1A1918] text-[#FAF9F7] text-[14px] font-medium rounded-sm hover:bg-[#33302E] transition-colors cursor-pointer"
                 >
-                  Подтвердить заказ
+                  {isRedirecting
+                    ? 'Переходим к оплате…'
+                    : paymentMethod === 'card'
+                      ? 'Перейти к оплате'
+                      : 'Подтвердить заказ'}
                 </button>
               </div>
             )}
