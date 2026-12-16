@@ -29,13 +29,15 @@ interface ChatMessageInput {
 }
 
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      // Gemini sometimes answers 503 under load, so retry before giving up.
+      retryOptions: {attempts: 3},
       headers: {
         'User-Agent': 'aistudio-build',
       },
